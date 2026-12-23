@@ -12,7 +12,7 @@ import {
   floodFill,
   ToolType,
   drawGhostStrokes,
-  findConnectedObjectBounds,
+  extractConnectedObject,
   findAllArtworkBounds,
   RectBounds,
 } from './utils/canvasTools';
@@ -69,7 +69,6 @@ function RubberIcon() {
 
 export default function App() {
   // Desktop & Window state
-  const [isMinimized, setIsMinimized] = useState(false);
   const [isMaximized, setIsMaximized] = useState(true);
   const [isWindowActive, setIsWindowActive] = useState(true);
   const [windowPos, setWindowPos] = useState({ x: 16, y: 12 });
@@ -106,11 +105,15 @@ export default function App() {
   const [zoomLevel, setZoomLevel] = useState(1);
   const [showGrid, setShowGrid] = useState(false);
   const [showCrtScanlines, setShowCrtScanlines] = useState(false);
+  const [canvasBgColor, setCanvasBgColor] = useState('#ffffff');
 
-  // Status bar readout
+  // Status bar readout, eyedropper loupe & retro notice dialog
   const [mouseCoords, setMouseCoords] = useState<{ x: number; y: number } | null>(null);
+  const [pickerHover, setPickerHover] = useState<{ x: number; y: number; hex: string } | null>(null);
+  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   // Hand Tool (Select & Move) state
+  const [handSelectMode, setHandSelectMode] = useState<'object' | 'area'>('object');
   const [selection, setSelection] = useState<{
     isActive: boolean;
     x: number;
@@ -162,6 +165,7 @@ export default function App() {
   // Canvas Refs
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const onionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Drawing state refs
   const isDrawingRef = useRef(false);
@@ -174,17 +178,17 @@ export default function App() {
   framesRef.current = frames;
 
   // Helper to create empty frame canvas
-  const createEmptyCanvas = useCallback(() => {
+  const createEmptyCanvas = useCallback((bgOverride?: string) => {
     const c = document.createElement('canvas');
     c.width = CANVAS_WIDTH;
     c.height = CANVAS_HEIGHT;
     const ctx = c.getContext('2d');
     if (ctx) {
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = bgOverride ?? canvasBgColor;
       ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
     }
     return c;
-  }, []);
+  }, [canvasBgColor]);
 
   // Sync main canvas with active frame
   const syncActiveFrameToCanvas = useCallback((frameIdx: number, frameList?: FrameItem[]) => {
@@ -233,26 +237,28 @@ export default function App() {
     // Previous frame ghost (red-tinted ghost strokes: #e74c3c)
     const prevIdx = activeFrameIndex > 0 ? activeFrameIndex - 1 : (isLooping ? list.length - 1 : -1);
     if (prevIdx >= 0 && list[prevIdx]) {
-      drawGhostStrokes(ctx, list[prevIdx].canvas, 235, 45, 45, onionOpacity, CANVAS_WIDTH, CANVAS_HEIGHT);
+      drawGhostStrokes(ctx, list[prevIdx].canvas, 235, 45, 45, onionOpacity, CANVAS_WIDTH, CANVAS_HEIGHT, canvasBgColor);
     }
 
     // Next frame ghost (cyan-blue tinted ghost strokes: #3498db)
     if (showNextGhost) {
       const nextIdx = activeFrameIndex < list.length - 1 ? activeFrameIndex + 1 : (isLooping ? 0 : -1);
       if (nextIdx >= 0 && nextIdx !== prevIdx && list[nextIdx]) {
-        drawGhostStrokes(ctx, list[nextIdx].canvas, 45, 130, 235, onionOpacity * 0.85, CANVAS_WIDTH, CANVAS_HEIGHT);
+        drawGhostStrokes(ctx, list[nextIdx].canvas, 45, 130, 235, onionOpacity * 0.85, CANVAS_WIDTH, CANVAS_HEIGHT, canvasBgColor);
       }
     }
-  }, [onionSkinEnabled, isPlaying, activeFrameIndex, isLooping, onionOpacity, showNextGhost, frames]);
+  }, [onionSkinEnabled, isPlaying, activeFrameIndex, isLooping, onionOpacity, showNextGhost, frames, canvasBgColor]);
 
   // Load demo animation preset
   const loadPreset = useCallback((presetType: 'ball' | 'stickman') => {
     soundFx.playClick();
+    setCanvasBgColor('#ffffff');
+    setIsWindowActive(true);
     const count = 8;
     const newFrames: FrameItem[] = [];
 
     for (let i = 0; i < count; i++) {
-      const c = createEmptyCanvas();
+      const c = createEmptyCanvas('#ffffff');
       const ctx = c.getContext('2d');
       if (ctx) {
         if (presetType === 'ball') {
@@ -309,6 +315,67 @@ export default function App() {
   useEffect(() => {
     renderOnionSkin();
   }, [renderOnionSkin]);
+
+  // Render zoomed 9x9 pixel loupe when Eyedropper hovers over the canvas
+  useEffect(() => {
+    if (tool !== 'picker' || !pickerHover || !mainCanvasRef.current || !loupeCanvasRef.current) return;
+    const srcCtx = mainCanvasRef.current.getContext('2d');
+    const dstCtx = loupeCanvasRef.current.getContext('2d');
+    if (!srcCtx || !dstCtx) return;
+
+    const grid = 9;
+    const half = 4;
+    const cell = 11; // 9 * 11 = 99px
+
+    const minX = Math.max(0, pickerHover.x - half);
+    const minY = Math.max(0, pickerHover.y - half);
+    const maxX = Math.min(CANVAS_WIDTH - 1, pickerHover.x + half);
+    const maxY = Math.min(CANVAS_HEIGHT - 1, pickerHover.y + half);
+    const patchW = maxX - minX + 1;
+    const patchH = maxY - minY + 1;
+    const patch = patchW > 0 && patchH > 0 ? srcCtx.getImageData(minX, minY, patchW, patchH).data : null;
+
+    dstCtx.clearRect(0, 0, grid * cell, grid * cell);
+
+    for (let row = 0; row < grid; row++) {
+      for (let col = 0; col < grid; col++) {
+        const px = pickerHover.x + (col - half);
+        const py = pickerHover.y + (row - half);
+        if (patch && px >= minX && px <= maxX && py >= minY && py <= maxY) {
+          const idx = ((py - minY) * patchW + (px - minX)) * 4;
+          dstCtx.fillStyle = `rgb(${patch[idx]}, ${patch[idx + 1]}, ${patch[idx + 2]})`;
+        } else {
+          // Out-of-bounds checkerboard
+          dstCtx.fillStyle = (row + col) % 2 === 0 ? '#a0a0a0' : '#707070';
+        }
+        dstCtx.fillRect(col * cell, row * cell, cell, cell);
+      }
+    }
+
+    // Crisp pixel grid lines
+    dstCtx.strokeStyle = 'rgba(0, 0, 0, 0.18)';
+    dstCtx.lineWidth = 1;
+    for (let i = 1; i < grid; i++) {
+      const pos = i * cell + 0.5;
+      dstCtx.beginPath();
+      dstCtx.moveTo(pos, 0);
+      dstCtx.lineTo(pos, grid * cell);
+      dstCtx.stroke();
+      dstCtx.beginPath();
+      dstCtx.moveTo(0, pos);
+      dstCtx.lineTo(grid * cell, pos);
+      dstCtx.stroke();
+    }
+
+    // Center target pixel highlight (black outer + white inner)
+    const cx = half * cell;
+    const cy = half * cell;
+    dstCtx.strokeStyle = '#000000';
+    dstCtx.lineWidth = 1;
+    dstCtx.strokeRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+    dstCtx.strokeStyle = '#ffffff';
+    dstCtx.strokeRect(cx + 1.5, cy + 1.5, cell - 3, cell - 3);
+  }, [tool, pickerHover]);
 
   // Playback loop
   useEffect(() => {
@@ -447,7 +514,7 @@ export default function App() {
     if (selectionRef.current.isActive) {
       commitSelection();
     }
-    const bounds = findAllArtworkBounds(ctx, CANVAS_WIDTH, CANVAS_HEIGHT);
+    const bounds = findAllArtworkBounds(ctx, CANVAS_WIDTH, CANVAS_HEIGHT, canvasBgColor);
     if (!bounds) return;
 
     saveUndoSnapshot();
@@ -458,7 +525,7 @@ export default function App() {
     if (!fCtx) return;
 
     fCtx.drawImage(mainCanvasRef.current, bounds.x, bounds.y, bounds.width, bounds.height, 0, 0, bounds.width, bounds.height);
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = canvasBgColor;
     ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
     const baseSnap = ctx.getImageData(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
     ctx.drawImage(floatCanvas, bounds.x, bounds.y);
@@ -474,12 +541,15 @@ export default function App() {
       baseSnapshot: baseSnap,
     });
     soundFx.playClick();
-  }, [commitSelection, saveUndoSnapshot]);
+  }, [commitSelection, saveUndoSnapshot, canvasBgColor]);
 
   // Helper to switch tool with selection auto-commit
   const changeTool = useCallback((newTool: ToolType) => {
     if (tool !== newTool && selectionRef.current.isActive) {
       commitSelection();
+    }
+    if (newTool !== 'picker') {
+      setPickerHover(null);
     }
     soundFx.playClick();
     setTool(newTool);
@@ -553,6 +623,7 @@ export default function App() {
   const handleCreateNewCanvas = useCallback((bgColor: string = '#ffffff', count: number = 1) => {
     soundFx.playClick();
     if (isPlaying) setIsPlaying(false);
+    setCanvasBgColor(bgColor);
 
     const safeCount = Math.max(1, Math.min(32, count));
     const newFrames: FrameItem[] = [];
@@ -665,10 +736,10 @@ export default function App() {
     saveUndoSnapshot();
     const ctx = mainCanvasRef.current.getContext('2d');
     if (!ctx) return;
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = canvasBgColor;
     ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
     updateActiveThumbnail();
-  }, [saveUndoSnapshot, updateActiveThumbnail]);
+  }, [saveUndoSnapshot, updateActiveThumbnail, canvasBgColor]);
 
   // Keyboard Shortcuts
   useEffect(() => {
@@ -817,13 +888,16 @@ export default function App() {
 
     // Eyedropper tool
     if (tool === 'picker') {
-      const pixel = ctx.getImageData(coords.x, coords.y, 1, 1).data;
+      const cx = Math.max(0, Math.min(CANVAS_WIDTH - 1, coords.x));
+      const cy = Math.max(0, Math.min(CANVAS_HEIGHT - 1, coords.y));
+      const pixel = ctx.getImageData(cx, cy, 1, 1).data;
       const hex = `#${((1 << 24) + (pixel[0] << 16) + (pixel[1] << 8) + pixel[2]).toString(16).slice(1)}`;
       if (e.button === 2) {
         setSecondaryColor(hex);
       } else {
         setPrimaryColor(hex);
       }
+      setPickerHover(null);
       changeTool('brush');
       soundFx.playClick();
       return;
@@ -853,7 +927,7 @@ export default function App() {
     } else if (tool === 'eraser') {
       ctx.beginPath();
       ctx.arc(coords.x, coords.y, brushSize, 0, Math.PI * 2);
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = canvasBgColor;
       ctx.fill();
     }
   };
@@ -861,6 +935,18 @@ export default function App() {
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const coords = getCanvasCoords(e);
     setMouseCoords(coords);
+
+    if (tool === 'picker' && mainCanvasRef.current) {
+      const ctx = mainCanvasRef.current.getContext('2d');
+      if (ctx) {
+        const cx = Math.max(0, Math.min(CANVAS_WIDTH - 1, coords.x));
+        const cy = Math.max(0, Math.min(CANVAS_HEIGHT - 1, coords.y));
+        const pixel = ctx.getImageData(cx, cy, 1, 1).data;
+        const hex = `#${((1 << 24) + (pixel[0] << 16) + (pixel[1] << 8) + pixel[2]).toString(16).slice(1)}`;
+        setPickerHover({ x: cx, y: cy, hex });
+      }
+      return;
+    }
 
     if (tool === 'hand') {
       if (
@@ -917,7 +1003,7 @@ export default function App() {
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.lineWidth = brushSize * 2;
-      ctx.strokeStyle = '#ffffff';
+      ctx.strokeStyle = canvasBgColor;
       ctx.moveTo(lastPointRef.current ? lastPointRef.current.x : coords.x, lastPointRef.current ? lastPointRef.current.y : coords.y);
       ctx.lineTo(coords.x, coords.y);
       ctx.stroke();
@@ -990,8 +1076,36 @@ export default function App() {
         const w = Math.abs(coords.x - start.x);
         const h = Math.abs(coords.y - start.y);
 
-        if (w >= 4 && h >= 4) {
-          // Dragged selection box
+        if (handSelectMode === 'object') {
+          // Whole Object mode: clicking OR selecting any small bit expands to the full connected object
+          const region: RectBounds =
+            w >= 4 || h >= 4
+              ? { x: minX, y: minY, width: w, height: h }
+              : { x: coords.x, y: coords.y, width: 1, height: 1 };
+          const extracted = extractConnectedObject(
+            ctx,
+            region,
+            CANVAS_WIDTH,
+            CANVAS_HEIGHT,
+            canvasBgColor
+          );
+          if (extracted) {
+            saveUndoSnapshot();
+            ctx.putImageData(extracted.baseSnapshot, 0, 0);
+            ctx.drawImage(extracted.floatCanvas, extracted.bounds.x, extracted.bounds.y);
+            setSelection({
+              isActive: true,
+              x: extracted.bounds.x,
+              y: extracted.bounds.y,
+              width: extracted.bounds.width,
+              height: extracted.bounds.height,
+              floatingCanvas: extracted.floatCanvas,
+              baseSnapshot: extracted.baseSnapshot,
+            });
+            soundFx.playClick();
+          }
+        } else if (w >= 4 && h >= 4) {
+          // Single Area mode: select only the dragged rectangular region
           saveUndoSnapshot();
           const floatCanvas = document.createElement('canvas');
           floatCanvas.width = w;
@@ -999,7 +1113,7 @@ export default function App() {
           const fCtx = floatCanvas.getContext('2d');
           if (fCtx) {
             fCtx.drawImage(canvas, minX, minY, w, h, 0, 0, w, h);
-            ctx.fillStyle = '#ffffff';
+            ctx.fillStyle = canvasBgColor;
             ctx.fillRect(minX, minY, w, h);
             const baseSnap = ctx.getImageData(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
             ctx.drawImage(floatCanvas, minX, minY);
@@ -1014,34 +1128,6 @@ export default function App() {
               baseSnapshot: baseSnap,
             });
             soundFx.playClick();
-          }
-        } else {
-          // Single click: detect connected object
-          const bounds = findConnectedObjectBounds(ctx, coords.x, coords.y, CANVAS_WIDTH, CANVAS_HEIGHT);
-          if (bounds) {
-            saveUndoSnapshot();
-            const floatCanvas = document.createElement('canvas');
-            floatCanvas.width = bounds.width;
-            floatCanvas.height = bounds.height;
-            const fCtx = floatCanvas.getContext('2d');
-            if (fCtx) {
-              fCtx.drawImage(canvas, bounds.x, bounds.y, bounds.width, bounds.height, 0, 0, bounds.width, bounds.height);
-              ctx.fillStyle = '#ffffff';
-              ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
-              const baseSnap = ctx.getImageData(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-              ctx.drawImage(floatCanvas, bounds.x, bounds.y);
-
-              setSelection({
-                isActive: true,
-                x: bounds.x,
-                y: bounds.y,
-                width: bounds.width,
-                height: bounds.height,
-                floatingCanvas: floatCanvas,
-                baseSnapshot: baseSnap,
-              });
-              soundFx.playClick();
-            }
           }
         }
         return;
@@ -1097,7 +1183,7 @@ export default function App() {
         progress: 100,
       }));
     } catch {
-      alert('Error exporting GIF. Please try again.');
+      setNoticeMessage('Error exporting GIF. Please try again.');
       setExportState((prev) => ({ ...prev, open: false }));
     }
   };
@@ -1139,7 +1225,7 @@ export default function App() {
         progress: 100,
       }));
     } catch {
-      alert('WebM recording not supported by browser.');
+      setNoticeMessage('WebM recording is not supported by this browser.');
       setExportState((prev) => ({ ...prev, open: false }));
     }
   };
@@ -1212,7 +1298,7 @@ export default function App() {
           }
         }
       } catch {
-        alert('Invalid project file.');
+        setNoticeMessage('Invalid project file. Please choose a valid Flipbook .json export.');
       }
     };
     reader.readAsText(file);
@@ -1282,72 +1368,13 @@ export default function App() {
         onChange={handleLoadProjectJson}
       />
 
-      {/* Retro Desktop Icons */}
-      <div className="absolute top-4 left-4 flex flex-col gap-5 z-0">
-        <button
-          type="button"
-          className="flex flex-col items-center w-20 p-1 cursor-pointer hover:bg-[#000080]/40 hover:outline-1 hover:outline-dotted hover:outline-white/80 text-center text-white"
-          onClick={() => {
-            soundFx.playClick();
-            setNewCanvasDialogOpen(true);
-            setIsMinimized(false);
-            setIsWindowActive(true);
-          }}
-          title="Start a new blank animation canvas"
-        >
-          <div className="w-10 h-10 flex items-center justify-center text-2xl drop-shadow-[1px_1px_0px_rgba(0,0,0,0.8)]">📄</div>
-          <span className="font-retro-pixel text-[11px] leading-tight px-1 bg-[#000080]/75">New Canvas</span>
-        </button>
-
-        <button
-          type="button"
-          className="flex flex-col items-center w-20 p-1 cursor-pointer hover:bg-[#000080]/40 hover:outline-1 hover:outline-dotted hover:outline-white/80 text-center text-white"
-          onClick={() => {
-            setIsMinimized(false);
-            setIsWindowActive(true);
-            soundFx.playClick();
-          }}
-        >
-          <div className="w-10 h-10 flex items-center justify-center text-2xl drop-shadow-[1px_1px_0px_rgba(0,0,0,0.8)]">🎬</div>
-          <span className="font-retro-pixel text-[11px] leading-tight px-1 bg-[#000080]/75">Flipbook Studio</span>
-        </button>
-
-        <button
-          type="button"
-          className="flex flex-col items-center w-20 p-1 cursor-pointer hover:bg-[#000080]/40 hover:outline-1 hover:outline-dotted hover:outline-white/80 text-center text-white"
-          onClick={() => loadPreset('ball')}
-        >
-          <div className="w-10 h-10 flex items-center justify-center text-2xl drop-shadow-[1px_1px_0px_rgba(0,0,0,0.8)]">⚽</div>
-          <span className="font-retro-pixel text-[11px] leading-tight px-1 bg-[#000080]/75">Demo: Ball</span>
-        </button>
-
-        <button
-          type="button"
-          className="flex flex-col items-center w-20 p-1 cursor-pointer hover:bg-[#000080]/40 hover:outline-1 hover:outline-dotted hover:outline-white/80 text-center text-white"
-          onClick={() => loadPreset('stickman')}
-        >
-          <div className="w-10 h-10 flex items-center justify-center text-2xl drop-shadow-[1px_1px_0px_rgba(0,0,0,0.8)]">🏃</div>
-          <span className="font-retro-pixel text-[11px] leading-tight px-1 bg-[#000080]/75">Demo: Stickman</span>
-        </button>
-
-        <button
-          type="button"
-          className="flex flex-col items-center w-20 p-1 cursor-pointer hover:bg-[#000080]/40 hover:outline-1 hover:outline-dotted hover:outline-white/80 text-center text-white"
-          onClick={() => setHelpDialogOpen(true)}
-        >
-          <div className="w-10 h-10 flex items-center justify-center text-2xl drop-shadow-[1px_1px_0px_rgba(0,0,0,0.8)]">💡</div>
-          <span className="font-retro-pixel text-[11px] leading-tight px-1 bg-[#000080]/75">Flipbook Tips</span>
-        </button>
-      </div>
-
       {/* Main App Window */}
-      {!isMinimized && (
-        <div
-          className={`win-window absolute flex flex-col z-10 ${
-            isMaximized
-              ? 'top-0 left-0 right-0 bottom-7'
-              : 'rounded-none shadow-2xl'
-          }`}
+      <div
+        className={`win-window absolute flex flex-col z-10 ${
+          isMaximized
+            ? 'top-0 left-0 right-0 bottom-7'
+            : 'rounded-none shadow-2xl'
+        }`}
           style={
             isMaximized
               ? undefined
@@ -1355,9 +1382,9 @@ export default function App() {
                   left: `${windowPos.x}px`,
                   top: `${windowPos.y}px`,
                   width: 'calc(100vw - 32px)',
-                  maxWidth: '1100px',
+                  maxWidth: '1120px',
                   height: 'calc(100vh - 50px)',
-                  maxHeight: '760px',
+                  maxHeight: '780px',
                 }
           }
           onPointerDown={() => setIsWindowActive(true)}
@@ -1372,23 +1399,15 @@ export default function App() {
           >
             <div className="flex items-center gap-1.5 font-retro-pixel font-bold tracking-wide text-sm">
               <span className="text-sm">🎬</span>
-              <span>Flipbook Studio '95 — [{frames.length} frames @ {fps}fps]</span>
+              <span>Flipbook Studio '95</span>
+              <span className="font-mono text-[11px] font-normal opacity-90">
+                · {frames.length} {frames.length === 1 ? 'frame' : 'frames'} · {fps} FPS
+              </span>
             </div>
             <div className="flex items-center gap-1 shrink-0" onPointerDown={(e) => e.stopPropagation()}>
               <button
                 type="button"
-                className="win-button w-4 h-3.5 flex items-center justify-center text-[10px] leading-none font-bold"
-                onClick={() => {
-                  soundFx.playClick();
-                  setIsMinimized(true);
-                }}
-                title="Minimize"
-              >
-                _
-              </button>
-              <button
-                type="button"
-                className="win-button w-4 h-3.5 flex items-center justify-center text-[10px] leading-none font-bold"
+                className="win-button w-4.5 h-4 flex items-center justify-center text-[10px] leading-none font-bold"
                 onClick={() => {
                   soundFx.playClick();
                   setIsMaximized((m) => !m);
@@ -1399,7 +1418,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className="win-button w-4 h-3.5 flex items-center justify-center text-[10px] leading-none font-bold"
+                className="win-button w-4.5 h-4 flex items-center justify-center text-[10px] leading-none font-bold"
                 onClick={() => {
                   soundFx.playClick();
                   setNewCanvasDialogOpen(true);
@@ -1411,13 +1430,13 @@ export default function App() {
             </div>
           </div>
 
-          {/* Menu Bar */}
-          <div className="win-menubar relative flex items-center gap-1 px-1 py-0.5 bg-[#c0c0c0] border-b border-[#808080] text-xs">
+          {/* Classic Menu Bar */}
+          <div className="win-menubar relative flex items-center gap-1 px-1.5 py-0.5 bg-[#c0c0c0] border-b border-[#808080] text-xs">
             {/* File Menu */}
             <div className="relative">
               <button
                 type="button"
-                className={`px-2 py-0.5 win-button text-xs ${activeMenu === 'file' ? 'active' : ''}`}
+                className={`px-2 py-0.5 win-button text-xs whitespace-nowrap shrink-0 ${activeMenu === 'file' ? 'active' : ''}`}
                 onClick={() => {
                   soundFx.playClick();
                   setActiveMenu(activeMenu === 'file' ? null : 'file');
@@ -1436,26 +1455,7 @@ export default function App() {
                     }}
                   >
                     <span>New Blank Canvas...</span>
-                    <span className="text-gray-500 font-normal">Ctrl+N</span>
-                  </div>
-                  <div className="border-t border-[#808080] my-1"></div>
-                  <div
-                    className="px-3 py-1 hover:bg-[#000080] hover:text-white cursor-pointer"
-                    onClick={() => {
-                      setActiveMenu(null);
-                      loadPreset('ball');
-                    }}
-                  >
-                    Sample: Bouncing Ball
-                  </div>
-                  <div
-                    className="px-3 py-1 hover:bg-[#000080] hover:text-white cursor-pointer"
-                    onClick={() => {
-                      setActiveMenu(null);
-                      loadPreset('stickman');
-                    }}
-                  >
-                    Sample: Walking Stickman
+                    <span className="opacity-70 font-normal">Ctrl+N</span>
                   </div>
                   <div className="border-t border-[#808080] my-1"></div>
                   <div
@@ -1514,7 +1514,7 @@ export default function App() {
             <div className="relative">
               <button
                 type="button"
-                className={`px-2 py-0.5 win-button text-xs ${activeMenu === 'edit' ? 'active' : ''}`}
+                className={`px-2 py-0.5 win-button text-xs whitespace-nowrap shrink-0 ${activeMenu === 'edit' ? 'active' : ''}`}
                 onClick={() => {
                   soundFx.playClick();
                   setActiveMenu(activeMenu === 'edit' ? null : 'edit');
@@ -1532,7 +1532,7 @@ export default function App() {
                     }}
                   >
                     <span>Undo</span>
-                    <span className="text-gray-500">Ctrl+Z</span>
+                    <span className="opacity-70">Ctrl+Z</span>
                   </div>
                   <div
                     className="px-3 py-1 hover:bg-[#000080] hover:text-white cursor-pointer flex justify-between"
@@ -1542,7 +1542,7 @@ export default function App() {
                     }}
                   >
                     <span>Redo</span>
-                    <span className="text-gray-500">Ctrl+Y</span>
+                    <span className="opacity-70">Ctrl+Y</span>
                   </div>
                   <div className="border-t border-[#808080] my-1"></div>
                   <div
@@ -1580,7 +1580,7 @@ export default function App() {
             <div className="relative">
               <button
                 type="button"
-                className={`px-2 py-0.5 win-button text-xs ${activeMenu === 'view' ? 'active' : ''}`}
+                className={`px-2 py-0.5 win-button text-xs whitespace-nowrap shrink-0 ${activeMenu === 'view' ? 'active' : ''}`}
                 onClick={() => {
                   soundFx.playClick();
                   setActiveMenu(activeMenu === 'view' ? null : 'view');
@@ -1670,7 +1670,7 @@ export default function App() {
             <div className="relative">
               <button
                 type="button"
-                className={`px-2 py-0.5 win-button text-xs ${activeMenu === 'help' ? 'active' : ''}`}
+                className={`px-2 py-0.5 win-button text-xs whitespace-nowrap shrink-0 ${activeMenu === 'help' ? 'active' : ''}`}
                 onClick={() => {
                   soundFx.playClick();
                   setActiveMenu(activeMenu === 'help' ? null : 'help');
@@ -1713,23 +1713,47 @@ export default function App() {
             </div>
           </div>
 
-          {/* Quick Playback Bar */}
+          {/* Streamlined Single-Row Control Bar */}
           <div className="flex flex-wrap items-center justify-between px-2 py-1 bg-[#c0c0c0] border-b border-[#808080] gap-2">
+            {/* Project & Undo/Redo */}
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                className="win-button px-2 py-1 font-bold text-xs"
+                className="win-button px-2 py-1 font-bold text-xs flex items-center gap-1 whitespace-nowrap shrink-0"
                 onClick={() => {
                   soundFx.playClick();
-                  setActiveFrameIndex(0);
+                  setNewCanvasDialogOpen(true);
                 }}
-                title="First Frame (Home)"
+                title="Start a new blank canvas (Ctrl+N)"
               >
-                |◀
+                <span>📄</span>
+                <span>New</span>
               </button>
               <button
                 type="button"
-                className="win-button px-2 py-1 font-bold text-xs"
+                className="win-button px-2 py-1 text-xs whitespace-nowrap shrink-0"
+                onClick={handleUndo}
+                title="Undo (Ctrl+Z)"
+              >
+                ↶ Undo
+              </button>
+              <button
+                type="button"
+                className="win-button px-2 py-1 text-xs whitespace-nowrap shrink-0"
+                onClick={handleRedo}
+                title="Redo (Ctrl+Y)"
+              >
+                ↷ Redo
+              </button>
+            </div>
+
+            <div className="w-[2px] h-5 bg-[#808080] border-r border-white hidden sm:block" />
+
+            {/* Playback & Speed */}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className="win-button px-2 py-1 font-bold text-xs whitespace-nowrap shrink-0"
                 onClick={() => {
                   soundFx.playClick();
                   setActiveFrameIndex((i) => Math.max(0, i - 1));
@@ -1740,7 +1764,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className={`win-button px-3 py-1 font-bold text-xs flex items-center gap-1.5 ${isPlaying ? 'active' : ''}`}
+                className={`win-button px-3 py-1 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 ${isPlaying ? 'active' : ''}`}
                 onClick={() => {
                   soundFx.playClick();
                   setIsPlaying((p) => !p);
@@ -1752,7 +1776,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className="win-button px-2 py-1 font-bold text-xs"
+                className="win-button px-2 py-1 font-bold text-xs whitespace-nowrap shrink-0"
                 onClick={() => {
                   soundFx.playClick();
                   setActiveFrameIndex((i) => Math.min(frames.length - 1, i + 1));
@@ -1763,116 +1787,78 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className="win-button px-2 py-1 font-bold text-xs"
-                onClick={() => {
-                  soundFx.playClick();
-                  setActiveFrameIndex(frames.length - 1);
-                }}
-                title="Last Frame (End)"
-              >
-                ▶|
-              </button>
-
-              <button
-                type="button"
-                className={`win-button px-2 py-1 text-xs ${isLooping ? 'active font-bold' : ''}`}
+                className={`win-button px-2 py-1 text-xs whitespace-nowrap shrink-0 ${isLooping ? 'active font-bold' : ''}`}
                 onClick={() => {
                   soundFx.playClick();
                   setIsLooping((l) => !l);
                 }}
-                title="Toggle Looping"
+                title="Loop animation"
               >
-                🔁 Loop
+                🔁
               </button>
 
-              <div className="win-inset px-2 py-0.5 bg-white font-mono text-xs font-bold min-w-24 text-center">
-                Frame {activeFrameIndex + 1} / {frames.length}
+              <span className="win-inset px-2 py-0.5 bg-white font-mono text-xs font-bold min-w-16 text-center whitespace-nowrap">
+                {activeFrameIndex + 1} / {frames.length}
+              </span>
+
+              <div className="flex items-center gap-1.5 pl-1">
+                <input
+                  type="range"
+                  min="1"
+                  max="24"
+                  value={fps}
+                  onChange={(e) => setFps(parseInt(e.target.value, 10))}
+                  className="w-18 cursor-pointer accent-[#000080]"
+                  title="Playback speed (1–24 FPS)"
+                />
+                <span className="font-mono text-xs font-bold w-12 text-right whitespace-nowrap">{fps} FPS</span>
               </div>
             </div>
 
-            {/* FPS Speed Slider */}
-            <div className="flex items-center gap-2 win-outset-thin px-2 py-0.5 bg-[#d4d0c8]">
-              <span className="font-bold text-[11px]">Speed:</span>
-              <input
-                type="range"
-                min="1"
-                max="24"
-                value={fps}
-                onChange={(e) => setFps(parseInt(e.target.value, 10))}
-                className="w-20 cursor-pointer accent-[#000080]"
-              />
-              <span className="font-mono text-xs font-bold w-12 text-right">{fps} FPS</span>
-            </div>
+            <div className="w-[2px] h-5 bg-[#808080] border-r border-white hidden md:block" />
 
-            {/* Onion Skin controls */}
-            <div className="flex items-center gap-1.5 win-outset-thin px-2 py-0.5 bg-[#d4d0c8]">
+            {/* Onion Skin & Export */}
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                className={`win-button px-2 py-0.5 text-xs ${onionSkinEnabled ? 'active font-bold text-[#000080]' : ''}`}
+                className={`win-button px-2 py-1 text-xs whitespace-nowrap shrink-0 ${onionSkinEnabled ? 'active font-bold text-[#000080]' : ''}`}
                 onClick={() => {
                   soundFx.playClick();
                   setOnionSkinEnabled((o) => !o);
                 }}
-                title="Toggle Onion Skin (O) - Red ghost shows previous frame"
+                title="Onion Skin (O) — Red ghost shows previous frame"
               >
-                👻 Onion Skin
+                👻 Onion
               </button>
-              <button
-                type="button"
-                className={`win-button px-1.5 py-0.5 text-[10px] ${showNextGhost ? 'active font-bold text-[#0055aa]' : ''}`}
-                onClick={() => {
-                  soundFx.playClick();
-                  setShowNextGhost((g) => !g);
-                }}
-                title="Toggle Next Frame Ghost in cyan"
-              >
-                +Next
-              </button>
-              <span className="text-[10px] text-gray-700">Opacity:</span>
-              <input
-                type="range"
-                min="0.1"
-                max="0.8"
-                step="0.05"
-                value={onionOpacity}
-                onChange={(e) => setOnionOpacity(parseFloat(e.target.value))}
-                className="w-14 cursor-pointer accent-[#000080]"
-              />
-            </div>
+              {onionSkinEnabled && (
+                <>
+                  <button
+                    type="button"
+                    className={`win-button px-1.5 py-1 text-[11px] whitespace-nowrap shrink-0 ${showNextGhost ? 'active font-bold text-[#0055aa]' : ''}`}
+                    onClick={() => {
+                      soundFx.playClick();
+                      setShowNextGhost((g) => !g);
+                    }}
+                    title="Also show next frame in blue"
+                  >
+                    +Next
+                  </button>
+                  <input
+                    type="range"
+                    min="0.1"
+                    max="0.8"
+                    step="0.05"
+                    value={onionOpacity}
+                    onChange={(e) => setOnionOpacity(parseFloat(e.target.value))}
+                    className="w-14 cursor-pointer accent-[#000080]"
+                    title="Onion skin opacity"
+                  />
+                </>
+              )}
 
-            {/* Quick Actions */}
-            <div className="flex items-center gap-1">
               <button
                 type="button"
-                className="win-button px-2.5 py-1 font-bold text-xs bg-[#ffffff] hover:bg-[#f0f0f0] text-black flex items-center gap-1.5 border border-[#808080]"
-                onClick={() => {
-                  soundFx.playClick();
-                  setNewCanvasDialogOpen(true);
-                }}
-                title="Start a new blank animation canvas (Ctrl+N)"
-              >
-                <span>📄</span>
-                <span>New Canvas</span>
-              </button>
-              <button
-                type="button"
-                className="win-button px-2 py-1 font-bold text-xs"
-                onClick={handleUndo}
-                title="Undo (Ctrl+Z)"
-              >
-                ↶ Undo
-              </button>
-              <button
-                type="button"
-                className="win-button px-2 py-1 font-bold text-xs"
-                onClick={handleRedo}
-                title="Redo (Ctrl+Y)"
-              >
-                ↷ Redo
-              </button>
-              <button
-                type="button"
-                className="win-button px-2 py-1 font-bold text-xs bg-[#ffffc0]"
+                className="win-button px-2.5 py-1 font-bold text-xs bg-[#ffffc0] whitespace-nowrap shrink-0 ml-1"
                 onClick={handleExportGif}
                 title="Export as Animated GIF"
               >
@@ -1882,11 +1868,10 @@ export default function App() {
           </div>
 
           {/* Main Workspace */}
-          <div className="flex-1 flex overflow-hidden p-1 gap-1.5 bg-[#c0c0c0]">
-            {/* Left MS Paint-style Toolbox */}
-            <div className="w-24 flex flex-col gap-1.5 shrink-0 select-none">
+          <div className="flex-1 flex overflow-hidden p-1.5 gap-1.5 bg-[#c0c0c0]">
+            {/* Left Classic MS Paint Toolbox */}
+            <div className="w-26 flex flex-col gap-1.5 shrink-0 select-none overflow-y-auto">
               <div className="grid grid-cols-2 gap-1 win-inset p-1 bg-[#c0c0c0]">
-                {/* 1. Brush */}
                 <button
                   type="button"
                   className={`win-button h-7 flex items-center justify-center text-sm ${tool === 'brush' ? 'active' : ''}`}
@@ -1895,7 +1880,6 @@ export default function App() {
                 >
                   ✏️
                 </button>
-                {/* 2. Rubber / Eraser */}
                 <button
                   type="button"
                   className={`win-button h-7 flex items-center justify-center text-sm ${tool === 'eraser' ? 'active' : ''}`}
@@ -1904,16 +1888,14 @@ export default function App() {
                 >
                   <RubberIcon />
                 </button>
-                {/* 3. Hand Tool (Select & Move) */}
                 <button
                   type="button"
-                  className={`win-button h-7 flex items-center justify-center text-sm ${tool === 'hand' ? 'active bg-yellow-100 font-bold' : ''}`}
+                  className={`win-button h-7 flex items-center justify-center text-sm ${tool === 'hand' ? 'active font-bold' : ''}`}
                   onClick={() => changeTool('hand')}
-                  title="Hand: Select & Move Drawn Objects (H / M)"
+                  title="Hand: Select & Move Objects (H / M)"
                 >
                   ✋
                 </button>
-                {/* 4. Bucket */}
                 <button
                   type="button"
                   className={`win-button h-7 flex items-center justify-center text-sm ${tool === 'bucket' ? 'active' : ''}`}
@@ -1922,7 +1904,6 @@ export default function App() {
                 >
                   🪣
                 </button>
-                {/* 5. Picker */}
                 <button
                   type="button"
                   className={`win-button h-7 flex items-center justify-center text-sm ${tool === 'picker' ? 'active' : ''}`}
@@ -1931,7 +1912,6 @@ export default function App() {
                 >
                   💉
                 </button>
-                {/* 6. Line */}
                 <button
                   type="button"
                   className={`win-button h-7 flex items-center justify-center text-sm ${tool === 'line' ? 'active' : ''}`}
@@ -1940,7 +1920,6 @@ export default function App() {
                 >
                   📏
                 </button>
-                {/* 7. Rectangle */}
                 <button
                   type="button"
                   className={`win-button h-7 flex items-center justify-center text-sm ${tool === 'rect' ? 'active' : ''}`}
@@ -1949,7 +1928,6 @@ export default function App() {
                 >
                   ▭
                 </button>
-                {/* 8. Circle */}
                 <button
                   type="button"
                   className={`win-button h-7 flex items-center justify-center text-sm ${tool === 'circle' ? 'active' : ''}`}
@@ -1958,26 +1936,67 @@ export default function App() {
                 >
                   ⬭
                 </button>
-                {/* 9. Clear Frame */}
                 <button
                   type="button"
                   className="col-span-2 win-button h-6 flex items-center justify-center gap-1 text-[11px]"
                   onClick={handleClearFrame}
-                  title="Clear Frame"
+                  title="Clear current frame"
                 >
                   <span>🗑</span>
                   <span>Clear</span>
                 </button>
               </div>
 
-              {/* Hand Tool Options (Visible when Hand is active) */}
+              {/* Active Tool Label */}
+              <div className="text-center text-[11px] font-bold text-[#000080] py-0.5 bg-[#dfdfdf] win-outset-thin">
+                {tool === 'brush'
+                  ? 'Brush'
+                  : tool === 'eraser'
+                  ? 'Rubber'
+                  : tool === 'hand'
+                  ? 'Hand / Move'
+                  : tool === 'bucket'
+                  ? 'Fill Bucket'
+                  : tool === 'picker'
+                  ? 'Eyedropper'
+                  : tool === 'line'
+                  ? 'Line'
+                  : tool === 'rect'
+                  ? 'Rectangle'
+                  : 'Circle'}
+              </div>
+
+              {/* Hand Tool Options */}
               {tool === 'hand' && (
-                <div className="win-inset p-1.5 bg-[#d4d0c8] flex flex-col gap-1 text-center">
-                  <span className="text-[9px] font-bold text-gray-800 leading-tight">
-                    Hand / Move
-                  </span>
-                  <div className="text-[8px] text-gray-600 leading-tight">
-                    Click object or drag box to select & move.
+                <div className="win-inset p-1.5 bg-[#d4d0c8] flex flex-col gap-1.5 text-center">
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
+                      className={`win-button flex-1 py-1 text-[10px] leading-tight ${handSelectMode === 'object' ? 'active font-bold text-[#000080]' : ''}`}
+                      onClick={() => {
+                        soundFx.playClick();
+                        setHandSelectMode('object');
+                      }}
+                      title="Select whole connected object by clicking or dragging over any bit"
+                    >
+                      Whole Obj
+                    </button>
+                    <button
+                      type="button"
+                      className={`win-button flex-1 py-1 text-[10px] leading-tight ${handSelectMode === 'area' ? 'active font-bold text-[#000080]' : ''}`}
+                      onClick={() => {
+                        soundFx.playClick();
+                        setHandSelectMode('area');
+                      }}
+                      title="Drag a box to select a single rectangular area"
+                    >
+                      Single Area
+                    </button>
+                  </div>
+                  <div className="text-[10px] text-gray-700 leading-tight">
+                    {handSelectMode === 'object'
+                      ? 'Click or drag any bit to select the whole object.'
+                      : 'Drag a box to select a single area.'}
                   </div>
                   {selection.isActive ? (
                     <div className="flex flex-col gap-1 pt-1 border-t border-gray-400">
@@ -1985,170 +2004,74 @@ export default function App() {
                         type="button"
                         className="win-button w-full py-0.5 text-[10px] font-bold bg-[#ffffc0]"
                         onClick={commitSelection}
-                        title="Commit object at current position (Enter)"
+                        title="Drop object in place (Enter)"
                       >
-                        ✓ Drop Object
+                        ✓ Drop
                       </button>
                       <button
                         type="button"
                         className="win-button w-full py-0.5 text-[10px] text-red-700"
                         onClick={handleDeleteSelection}
-                        title="Delete selected object (Delete / Backspace)"
+                        title="Delete selection (Del)"
                       >
                         🗑 Delete
                       </button>
                     </div>
                   ) : (
-                    <div className="pt-1 border-t border-gray-400">
-                      <button
-                        type="button"
-                        className="win-button w-full py-0.5 text-[10px]"
-                        onClick={handleSelectAll}
-                        title="Select all artwork on this frame (Ctrl+A)"
-                      >
-                        Select All
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      className="win-button w-full py-0.5 text-[10px] mt-0.5"
+                      onClick={handleSelectAll}
+                      title="Select all artwork (Ctrl+A)"
+                    >
+                      Select All
+                    </button>
                   )}
                 </div>
               )}
 
-              {/* Brush Style Selector (Visible when Brush is active) */}
+              {/* Brush Style Selector (when Brush is active) */}
               {tool === 'brush' && (
                 <div className="win-inset p-1 bg-[#d4d0c8] flex flex-col gap-1">
-                  <div className="text-[9px] font-bold text-center text-gray-800 leading-none">
-                    Brush Styles
+                  <div className="text-[10px] font-bold text-center text-gray-800 capitalize">
+                    {brushStyle}
                   </div>
-                  
-                  {/* Classic Brushes */}
-                  <div className="grid grid-cols-3 gap-0.5">
-                    <button
-                      type="button"
-                      className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'round' ? 'active' : ''}`}
-                      onClick={() => {
-                        soundFx.playClick();
-                        setBrushStyle('round');
-                      }}
-                      title="Round: Smooth solid pen"
-                    >
-                      ✏️
-                    </button>
-                    <button
-                      type="button"
-                      className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'chisel' ? 'active' : ''}`}
-                      onClick={() => {
-                        soundFx.playClick();
-                        setBrushStyle('chisel');
-                      }}
-                      title="Chisel: Calligraphy 45° angle"
-                    >
-                      ✒️
-                    </button>
-                    <button
-                      type="button"
-                      className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'spray' ? 'active' : ''}`}
-                      onClick={() => {
-                        soundFx.playClick();
-                        setBrushStyle('spray');
-                      }}
-                      title="Spray: 90s MS Paint airbrush"
-                    >
-                      💨
-                    </button>
-                    <button
-                      type="button"
-                      className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'dither' ? 'active' : ''}`}
-                      onClick={() => {
-                        soundFx.playClick();
-                        setBrushStyle('dither');
-                      }}
-                      title="Dither: 50% checkerboard dither"
-                    >
-                      🏁
-                    </button>
-                    <button
-                      type="button"
-                      className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'marker' ? 'active' : ''}`}
-                      onClick={() => {
-                        soundFx.playClick();
-                        setBrushStyle('marker');
-                      }}
-                      title="Marker: Semi-transparent highlighter"
-                    >
-                      🖍️
-                    </button>
-                    <button
-                      type="button"
-                      className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'neon' ? 'active' : ''}`}
-                      onClick={() => {
-                        soundFx.playClick();
-                        setBrushStyle('neon');
-                      }}
-                      title="Neon: Glowing laser line"
-                    >
-                      💡
-                    </button>
-                  </div>
-
-                  {/* Animated Brushes Section */}
-                  <div className="pt-1 border-t border-gray-400 flex flex-col gap-0.5">
-                    <span className="text-[8px] font-bold text-center text-[#800080] tracking-tight">
-                      ANIMATED
-                    </span>
-                    <div className="grid grid-cols-2 gap-0.5">
+                  <div className="grid grid-cols-2 gap-0.5">
+                    {(
+                      [
+                        { id: 'round', icon: '✏️', tip: 'Round pen' },
+                        { id: 'chisel', icon: '✒️', tip: 'Chisel calligraphy' },
+                        { id: 'spray', icon: '💨', tip: 'Spray airbrush' },
+                        { id: 'dither', icon: '🏁', tip: '50% Dither pattern' },
+                        { id: 'marker', icon: '🖍️', tip: 'Marker highlighter' },
+                        { id: 'neon', icon: '💡', tip: 'Neon glow' },
+                        { id: 'rainbow', icon: '🌈', tip: 'Animated: Rainbow' },
+                        { id: 'stars', icon: '✨', tip: 'Animated: Stars' },
+                        { id: 'fire', icon: '🔥', tip: 'Animated: Fire' },
+                        { id: 'hearts', icon: '💖', tip: 'Animated: Hearts' },
+                      ] as const
+                    ).map((b) => (
                       <button
+                        key={b.id}
                         type="button"
-                        className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'rainbow' ? 'active bg-pink-100' : ''}`}
+                        className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === b.id ? 'active' : ''}`}
                         onClick={() => {
                           soundFx.playClick();
-                          setBrushStyle('rainbow');
+                          setBrushStyle(b.id);
                         }}
-                        title="Rainbow: Cycling spectrum hue stream"
+                        title={b.tip}
                       >
-                        🌈
+                        {b.icon}
                       </button>
-                      <button
-                        type="button"
-                        className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'stars' ? 'active bg-yellow-100' : ''}`}
-                        onClick={() => {
-                          soundFx.playClick();
-                          setBrushStyle('stars');
-                        }}
-                        title="Stars: Twinkling starburst diamonds"
-                      >
-                        ✨
-                      </button>
-                      <button
-                        type="button"
-                        className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'fire' ? 'active bg-orange-100' : ''}`}
-                        onClick={() => {
-                          soundFx.playClick();
-                          setBrushStyle('fire');
-                        }}
-                        title="Fire: Rising ember sparks & flame particles"
-                      >
-                        🔥
-                      </button>
-                      <button
-                        type="button"
-                        className={`win-button h-6 text-xs flex items-center justify-center ${brushStyle === 'hearts' ? 'active bg-red-100' : ''}`}
-                        onClick={() => {
-                          soundFx.playClick();
-                          setBrushStyle('hearts');
-                        }}
-                        title="Hearts: Pulsating retro pixel hearts"
-                      >
-                        💖
-                      </button>
-                    </div>
+                    ))}
                   </div>
                 </div>
               )}
 
-              {/* Tool Size Options */}
-              {tool !== 'hand' && (
+              {/* Size & Shape Fill Options */}
+              {(tool === 'brush' || tool === 'eraser' || tool === 'line' || tool === 'rect' || tool === 'circle') && (
                 <div className="win-inset p-1 flex flex-col items-center gap-1 bg-[#d4d0c8]">
-                  <span className="text-[10px] font-bold text-gray-700">Size</span>
+                  <span className="text-[10px] font-bold text-gray-700">Size · {brushSize}px</span>
                   <div className="grid grid-cols-3 gap-1 w-full">
                     {[1, 2, 4, 8, 16, 24].map((sz) => (
                       <button
@@ -2175,18 +2098,17 @@ export default function App() {
                   </div>
 
                   {(tool === 'rect' || tool === 'circle') && (
-                    <div className="w-full pt-1 border-t border-gray-400 flex flex-col items-center gap-1">
-                      <span className="text-[9px] font-bold">Fill</span>
+                    <div className="w-full pt-1 border-t border-gray-400 flex gap-1">
                       <button
                         type="button"
-                        className={`win-button w-full py-0.5 text-[10px] ${!fillShape ? 'active font-bold' : ''}`}
+                        className={`win-button flex-1 py-0.5 text-[10px] ${!fillShape ? 'active font-bold' : ''}`}
                         onClick={() => setFillShape(false)}
                       >
                         Outline
                       </button>
                       <button
                         type="button"
-                        className={`win-button w-full py-0.5 text-[10px] ${fillShape ? 'active font-bold' : ''}`}
+                        className={`win-button flex-1 py-0.5 text-[10px] ${fillShape ? 'active font-bold' : ''}`}
                         onClick={() => setFillShape(true)}
                       >
                         Solid
@@ -2197,17 +2119,18 @@ export default function App() {
               )}
             </div>
 
-            {/* Center Canvas Area */}
-            <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+            {/* Center Canvas + Color Strip + Filmstrip */}
+            <div className="flex-1 flex flex-col min-w-0 overflow-hidden gap-1">
               <div
                 className="flex-1 win-inset-deep bg-[#808080] overflow-auto flex items-center justify-center p-2 relative"
                 style={{ imageRendering: 'pixelated' }}
               >
                 <div
-                  className="relative shadow-xl border border-black bg-white shrink-0"
+                  className="relative shadow-xl border border-black shrink-0"
                   style={{
                     width: `${CANVAS_WIDTH * zoomLevel}px`,
                     height: `${CANVAS_HEIGHT * zoomLevel}px`,
+                    backgroundColor: canvasBgColor,
                   }}
                 >
                   <canvas
@@ -2233,6 +2156,12 @@ export default function App() {
                     onPointerMove={handlePointerMove}
                     onPointerUp={handlePointerUp}
                     onPointerCancel={handlePointerUp}
+                    onPointerLeave={() => {
+                      if (!isDrawingRef.current) {
+                        setMouseCoords(null);
+                      }
+                      setPickerHover(null);
+                    }}
                     onContextMenu={(e) => e.preventDefault()}
                   />
 
@@ -2264,24 +2193,17 @@ export default function App() {
                         backgroundColor: 'rgba(0, 0, 128, 0.05)',
                       }}
                     >
-                      {/* Corner and edge resize handles (authentic Win95 squares) */}
                       <div className="absolute -top-1 -left-1 w-2 h-2 bg-white border border-black" />
                       <div className="absolute -top-1 -right-1 w-2 h-2 bg-white border border-black" />
                       <div className="absolute -bottom-1 -left-1 w-2 h-2 bg-white border border-black" />
                       <div className="absolute -bottom-1 -right-1 w-2 h-2 bg-white border border-black" />
-                      <div className="absolute -top-1 left-1/2 -translate-x-1/2 w-2 h-2 bg-white border border-black" />
-                      <div className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-2 h-2 bg-white border border-black" />
-                      <div className="absolute top-1/2 -left-1 -translate-y-1/2 w-2 h-2 bg-white border border-black" />
-                      <div className="absolute top-1/2 -right-1 -translate-y-1/2 w-2 h-2 bg-white border border-black" />
-
-                      {/* Floating Move Tag */}
-                      <div className="absolute -top-5 left-0 px-1 py-0.2 bg-[#ffffc0] border border-black text-[9px] font-sans font-bold text-black whitespace-nowrap shadow">
-                        ✋ Drag to Move · [Del] cut · [Enter] drop
+                      <div className="absolute -top-5 left-0 px-1 py-0.5 bg-[#ffffc0] border border-black text-[9px] font-sans font-bold text-black whitespace-nowrap shadow">
+                        Drag to move · Enter to drop · Del to delete
                       </div>
                     </div>
                   )}
 
-                  {/* Onion Skin overlay canvas - sits directly on top of drawing canvas */}
+                  {/* Onion Skin overlay canvas */}
                   <canvas
                     ref={onionCanvasRef}
                     width={CANVAS_WIDTH}
@@ -2295,35 +2217,77 @@ export default function App() {
                       className="absolute top-0 left-0 w-full h-full pointer-events-none z-30"
                       style={{
                         backgroundImage:
-                          'linear-gradient(to right, rgba(0,0,0,0.1) 1px, transparent 1px), linear-gradient(to bottom, rgba(0,0,0,0.1) 1px, transparent 1px)',
+                          'linear-gradient(to right, rgba(0,0,0,0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(0,0,0,0.12) 1px, transparent 1px)',
                         backgroundSize: `${32 * zoomLevel}px ${32 * zoomLevel}px`,
                       }}
                     />
                   )}
+
+                  {/* Eyedropper Zoom Magnifier Loupe */}
+                  {tool === 'picker' && pickerHover && (
+                    <div
+                      className="absolute pointer-events-none z-40 win-window bg-[#c0c0c0] p-1 shadow-xl flex flex-col gap-1"
+                      style={{
+                        left: `${
+                          pickerHover.x * zoomLevel > CANVAS_WIDTH * zoomLevel - 135
+                            ? Math.max(4, pickerHover.x * zoomLevel - 122)
+                            : pickerHover.x * zoomLevel + 16
+                        }px`,
+                        top: `${
+                          pickerHover.y * zoomLevel > CANVAS_HEIGHT * zoomLevel - 145
+                            ? Math.max(4, pickerHover.y * zoomLevel - 138)
+                            : pickerHover.y * zoomLevel + 16
+                        }px`,
+                      }}
+                    >
+                      <canvas
+                        ref={loupeCanvasRef}
+                        width={99}
+                        height={99}
+                        className="win-inset block bg-white"
+                        style={{ imageRendering: 'pixelated' }}
+                      />
+                      <div className="flex items-center justify-between gap-1.5 px-0.5 text-[10px] font-mono">
+                        <span
+                          className="w-3.5 h-3.5 win-outset-thin shrink-0"
+                          style={{ backgroundColor: pickerHover.hex }}
+                        />
+                        <span className="font-bold uppercase text-black">{pickerHover.hex}</span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
-              {/* Bottom Color Palette */}
-              <div className="flex items-center gap-2 p-1 bg-[#c0c0c0] border-t border-[#808080] shrink-0">
-                <div className="relative w-8 h-8 win-inset bg-[#c0c0c0] shrink-0">
+              {/* Clean Color Palette Strip (Colors Only) */}
+              <div className="flex items-center gap-2 px-1.5 py-1 bg-[#c0c0c0] border-t border-[#808080] shrink-0">
+                <button
+                  type="button"
+                  className="relative w-8 h-8 win-inset bg-[#c0c0c0] shrink-0 cursor-pointer"
+                  onClick={() => {
+                    soundFx.playClick();
+                    const prevPrimary = primaryColor;
+                    setPrimaryColor(secondaryColor);
+                    setSecondaryColor(prevPrimary);
+                  }}
+                  title="Click to swap Primary & Secondary colors"
+                >
                   <div
                     className="absolute bottom-1 right-1 w-4 h-4 win-outset-thin"
                     style={{ backgroundColor: secondaryColor }}
-                    title={`Secondary: ${secondaryColor}`}
                   />
                   <div
                     className="absolute top-1 left-1 w-4 h-4 win-outset-thin z-10"
                     style={{ backgroundColor: primaryColor }}
-                    title={`Primary: ${primaryColor}`}
                   />
-                </div>
+                </button>
 
                 <div className="grid grid-rows-2 grid-flow-col gap-0.5 win-inset p-0.5 bg-[#808080]">
                   {WIN95_PALETTE.map((hex, idx) => (
                     <button
                       key={idx}
                       type="button"
-                      className="w-3.5 h-3.5 win-outset-thin cursor-pointer focus:outline-none"
+                      className="w-4 h-4 win-outset-thin cursor-pointer focus:outline-none"
                       style={{ backgroundColor: hex }}
                       onClick={() => {
                         soundFx.playClick();
@@ -2334,71 +2298,77 @@ export default function App() {
                         soundFx.playClick();
                         setSecondaryColor(hex);
                       }}
-                      title={`${hex} (Left: Primary, Right: Secondary)`}
+                      title={`${hex} (Left-click: Primary, Right-click: Secondary)`}
                     />
                   ))}
                 </div>
 
-                <div className="flex items-center gap-1">
-                  <label className="win-button px-1.5 py-1 text-[10px] cursor-pointer flex items-center gap-1">
-                    <span>🎨 Custom</span>
-                    <input
-                      type="color"
-                      value={primaryColor}
-                      onChange={(e) => setPrimaryColor(e.target.value)}
-                      className="w-4 h-4 p-0 border-0 cursor-pointer opacity-0 absolute"
-                    />
-                  </label>
-                </div>
+                <label className="win-button px-2 py-1 text-[11px] cursor-pointer flex items-center gap-1 relative whitespace-nowrap shrink-0">
+                  <span>🎨 Custom</span>
+                  <input
+                    type="color"
+                    value={primaryColor}
+                    onChange={(e) => setPrimaryColor(e.target.value)}
+                    className="w-4 h-4 p-0 border-0 cursor-pointer opacity-0 absolute inset-0"
+                  />
+                </label>
 
-                <div className="ml-auto flex items-center gap-1">
-                  <button
-                    type="button"
-                    className="win-button px-2 py-1 font-bold text-xs"
-                    onClick={handleAddFrame}
-                    title="Add new frame (N)"
-                  >
-                    + Add Frame
-                  </button>
-                  <button
-                    type="button"
-                    className="win-button px-2 py-1 font-bold text-xs"
-                    onClick={handleDuplicateFrame}
-                    title="Duplicate active frame (D)"
-                  >
-                    📋 Duplicate
-                  </button>
-                  <button
-                    type="button"
-                    className="win-button px-2 py-1 text-xs"
-                    onClick={() => handleMoveFrame('left')}
-                    title="Move frame left"
-                    disabled={activeFrameIndex === 0}
-                  >
-                    ◀ Move
-                  </button>
-                  <button
-                    type="button"
-                    className="win-button px-2 py-1 text-xs"
-                    onClick={() => handleMoveFrame('right')}
-                    title="Move frame right"
-                    disabled={activeFrameIndex === frames.length - 1}
-                  >
-                    Move ▶
-                  </button>
-                  <button
-                    type="button"
-                    className="win-button px-2 py-1 text-xs text-red-700"
-                    onClick={handleDeleteFrame}
-                    title="Delete frame"
-                  >
-                    🗑 Delete
-                  </button>
-                </div>
+                <span className="ml-auto text-[10px] text-gray-700 hidden md:inline">
+                  Left-click: Foreground · Right-click: Background
+                </span>
               </div>
 
-              {/* Filmstrip Timeline */}
-              <div className="h-26 bg-[#c0c0c0] border-t border-[#808080] p-1 flex flex-col shrink-0">
+              {/* Filmstrip Timeline + Dedicated Frame Controls */}
+              <div className="h-26 bg-[#c0c0c0] border-t border-[#808080] p-1 flex items-stretch gap-1.5 shrink-0">
+                <div className="flex flex-col justify-center gap-1 shrink-0 w-24">
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
+                      className="win-button flex-1 py-1 font-bold text-[11px]"
+                      onClick={handleAddFrame}
+                      title="Add blank frame (N)"
+                    >
+                      + Add
+                    </button>
+                    <button
+                      type="button"
+                      className="win-button flex-1 py-1 font-bold text-[11px]"
+                      onClick={handleDuplicateFrame}
+                      title="Duplicate active frame (D)"
+                    >
+                      📋 Dup
+                    </button>
+                  </div>
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
+                      className="win-button flex-1 py-0.5 text-[11px]"
+                      onClick={() => handleMoveFrame('left')}
+                      title="Move frame left"
+                      disabled={activeFrameIndex === 0}
+                    >
+                      ◀
+                    </button>
+                    <button
+                      type="button"
+                      className="win-button flex-1 py-0.5 text-[11px]"
+                      onClick={() => handleMoveFrame('right')}
+                      title="Move frame right"
+                      disabled={activeFrameIndex === frames.length - 1}
+                    >
+                      ▶
+                    </button>
+                    <button
+                      type="button"
+                      className="win-button flex-1 py-0.5 text-[11px] text-red-700"
+                      onClick={handleDeleteFrame}
+                      title="Delete frame"
+                    >
+                      🗑
+                    </button>
+                  </div>
+                </div>
+
                 <div className="flex-1 win-inset filmstrip-track px-2 flex items-center gap-2 overflow-x-auto">
                   {frames.map((frame, index) => {
                     const isActive = index === activeFrameIndex;
@@ -2449,38 +2419,67 @@ export default function App() {
             </div>
           </div>
 
-          {/* Window Bottom Status Bar */}
+          {/* Simplified Bottom Status Bar */}
           <div className="h-5.5 bg-[#c0c0c0] border-t border-[#808080] px-1 py-0.5 flex items-center gap-1 text-[11px] shrink-0">
             <div className="win-inset px-2 py-0.5 flex-1 truncate bg-[#d4d0c8]">
               {isPlaying
-                ? `Playing animation at ${fps} FPS... (Space to pause)`
-                : `Tool: ${tool.toUpperCase()} · ${
-                    tool === 'hand'
-                      ? selection.isActive
-                        ? `Object selected at (${selection.x}, ${selection.y}) · Drag to move · Enter to drop · Del to cut`
-                        : 'Click drawn object or drag box to select & move'
-                      : tool === 'brush'
-                      ? `Brush (${brushStyle.toUpperCase()}) · ${brushSize}px`
-                      : tool === 'eraser'
-                      ? `Rubber / Eraser size ${brushSize * 2}px`
-                      : tool === 'bucket'
-                      ? 'Click region to fill'
-                      : tool === 'picker'
-                      ? 'Click to sample color'
-                      : `Draw ${tool}`
-                  }`}
+                ? `Playing at ${fps} FPS (Space to pause)`
+                : tool === 'hand'
+                ? selection.isActive
+                  ? 'Drag selection to move · Enter to drop · Delete to remove'
+                  : handSelectMode === 'object'
+                  ? 'Whole Object mode: click or drag any bit to select the whole drawing'
+                  : 'Single Area mode: drag a box to select and move that area'
+                : tool === 'brush'
+                ? `Brush (${brushStyle}) · ${brushSize}px`
+                : tool === 'eraser'
+                ? `Rubber eraser · ${brushSize * 2}px`
+                : tool === 'bucket'
+                ? 'Click an enclosed area to fill with color'
+                : tool === 'picker'
+                ? pickerHover
+                  ? `Eyedropper · ${pickerHover.hex.toUpperCase()} at (${pickerHover.x}, ${pickerHover.y})`
+                  : 'Hover canvas to zoom in and pick an exact pixel color'
+                : `Drag on canvas to draw a ${tool}`}
             </div>
 
-            <div className="win-inset px-2 py-0.5 w-24 text-center font-mono bg-[#d4d0c8]">
-              {mouseCoords ? `${mouseCoords.x}, ${mouseCoords.y}` : '--- , ---'}
+            <div className="win-inset px-2 py-0.5 w-36 text-center font-mono bg-[#d4d0c8] whitespace-nowrap">
+              {mouseCoords ? `${mouseCoords.x}, ${mouseCoords.y}` : '--- , ---'} · 640×480
             </div>
+          </div>
+        </div>
 
-            <div className="win-inset px-2 py-0.5 w-20 text-center font-mono bg-[#d4d0c8]">
-              640x480
+      {/* Retro Win95 Notice Dialog (replaces browser alert) */}
+      {noticeMessage && (
+        <div className="fixed inset-0 bg-black/40 z-[60] flex items-center justify-center p-4">
+          <div className="win-window w-80 bg-[#c0c0c0] shadow-2xl">
+            <div className="win-titlebar flex items-center justify-between px-2 py-1">
+              <span className="font-bold text-xs">Flipbook Studio</span>
+              <button
+                type="button"
+                className="win-button w-4 h-3.5 text-[10px] leading-none"
+                onClick={() => setNoticeMessage(null)}
+              >
+                ✕
+              </button>
             </div>
-
-            <div className="win-inset px-2 py-0.5 w-20 text-center font-mono font-bold bg-[#d4d0c8]">
-              {activeFrameIndex + 1} / {frames.length}
+            <div className="p-4 flex flex-col gap-3">
+              <div className="flex items-center gap-3 text-xs">
+                <span className="text-2xl">⚠️</span>
+                <span>{noticeMessage}</span>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  className="win-button px-5 py-1 font-bold"
+                  onClick={() => {
+                    soundFx.playClick();
+                    setNoticeMessage(null);
+                  }}
+                >
+                  OK
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -2830,6 +2829,10 @@ export default function App() {
 
             <div className="border-t border-[#808080] my-1"></div>
 
+            <div className="px-3 pt-1 pb-0.5 text-[10px] font-bold uppercase text-gray-600 tracking-wide">
+              Samples
+            </div>
+
             <div
               className="px-3 py-1.5 hover:bg-[#000080] hover:text-white cursor-pointer flex items-center gap-2.5"
               onClick={() => {
@@ -2838,7 +2841,7 @@ export default function App() {
               }}
             >
               <span className="text-base">⚽</span>
-              <span>Demo: Bouncing Ball</span>
+              <span>Sample: Bouncing Ball</span>
             </div>
 
             <div
@@ -2849,7 +2852,7 @@ export default function App() {
               }}
             >
               <span className="text-base">🏃</span>
-              <span>Demo: Stickman</span>
+              <span>Sample: Stickman</span>
             </div>
 
             <div className="border-t border-[#808080] my-1"></div>
@@ -2935,18 +2938,11 @@ export default function App() {
           <button
             type="button"
             className={`win-button h-5.5 px-2 flex items-center gap-1.5 text-xs max-w-48 truncate ${
-              !isMinimized && isWindowActive ? 'active font-bold' : ''
+              isWindowActive ? 'active font-bold' : ''
             }`}
             onClick={() => {
               soundFx.playClick();
-              if (isMinimized) {
-                setIsMinimized(false);
-                setIsWindowActive(true);
-              } else if (isWindowActive) {
-                setIsMinimized(true);
-              } else {
-                setIsWindowActive(true);
-              }
+              setIsWindowActive(true);
             }}
           >
             <span>🎬</span>
